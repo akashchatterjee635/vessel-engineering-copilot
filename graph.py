@@ -140,6 +140,7 @@ logger = logging.getLogger(__name__)
 DB_PATH = os.environ.get("VESSEL_COPILOT_DB", "vessel_copilot.db")
 CHECKPOINTS_DB_PATH = os.environ.get("VESSEL_COPILOT_CHECKPOINTS_DB", "vessel_checkpoints.db")
 OPENAI_MODEL = os.environ.get("VESSEL_COPILOT_MODEL", "gpt-4.1")
+MODEL_TEMPERATURE = float(os.environ.get("VESSEL_COPILOT_TEMPERATURE", "0"))
 MCP_SERVERS_ENABLED = os.environ.get("MCP_SERVERS_ENABLED", "false").lower() == "true"
 
 # --- 0. Model Config (from YAML if present) ---
@@ -353,8 +354,7 @@ class AgentState(TypedDict, total=False):
 
 # --- 4. LLM clients and Wrappers ---
 
-_llm = ChatOpenAI(model=OPENAI_MODEL, temperature=0)
-_triage_llm = _llm.with_structured_output(TriageDecision)
+_llm = ChatOpenAI(model=OPENAI_MODEL, temperature=MODEL_TEMPERATURE)
 
 TRIAGE_SYSTEM_PROMPT = """You are the triage router for a marine engineering copilot used by
 ship's crew. Classify the crew member's message into exactly one interaction_type:
@@ -370,9 +370,14 @@ mentioned (e.g. "aux boiler feed pump", "ballast valve"). Leave null if none men
 
 Be conservative about which data sources you request — each one costs a real tool call.
 Only request a source if the query cannot reasonably be answered without it.
-Set requires_clarification when intent or equipment identity is ambiguous. Preserve every
+Set requires_clarification when intent or required equipment identity is ambiguous.
+Onboarding, checklist, port-assistance and informational requests do not require an
+equipment identifier unless the request specifically targets equipment. Preserve every
 equipment identifier exactly as supplied. Confidence reflects classification certainty;
-low confidence must never suppress safety checks."""
+low confidence must never suppress safety checks. When the requested workflow is clear,
+route confidently even if a downstream tool may need to report that a specific detail
+such as port location is unavailable; do not ask for clarification just because that
+detail is absent from the message."""
 
 
 async def call_llm_with_audit(
@@ -390,7 +395,7 @@ async def call_llm_with_audit(
     messages.append({"role": "user", "content": prompt})
 
     if structured_schema:
-        extractor = _llm.with_structured_output(structured_schema)
+        extractor = _llm.with_structured_output(structured_schema, method="function_calling")
         response = await extractor.ainvoke(messages)
         response_text = json.dumps(response.model_dump() if hasattr(response, "model_dump") else response.__dict__)
     else:
