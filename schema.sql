@@ -154,7 +154,15 @@ CREATE TABLE work_orders (
     equipment_id TEXT NOT NULL,
     created_by_agent TEXT NOT NULL,
     justification TEXT NOT NULL,
-    status TEXT CHECK(status IN ('pending', 'approved', 'rejected')) DEFAULT 'pending',
+    status TEXT CHECK(status IN ('draft', 'validated', 'pending_approval', 'approved', 'released', 'execution_reported', 'verified', 'closed', 'rejected')) DEFAULT 'draft',
+    proposal_version INTEGER NOT NULL DEFAULT 1,
+    proposal_hash TEXT NOT NULL DEFAULT '',
+    policy_version TEXT NOT NULL DEFAULT '1',
+    evidence_ids TEXT NOT NULL DEFAULT '[]',
+    approved_by TEXT,
+    approved_at TIMESTAMP,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    version INTEGER NOT NULL DEFAULT 1,
     timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE RESTRICT,
     FOREIGN KEY (vessel_id) REFERENCES vessels(id) ON DELETE RESTRICT,
@@ -163,6 +171,21 @@ CREATE TABLE work_orders (
 );
 CREATE INDEX idx_work_orders_thread_turn ON work_orders(thread_id, turn_id);
 CREATE INDEX idx_work_orders_equipment ON work_orders(equipment_id);
+
+CREATE TABLE work_order_events (
+    id TEXT PRIMARY KEY,
+    work_order_id TEXT NOT NULL,
+    from_status TEXT,
+    to_status TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    proposal_version INTEGER NOT NULL,
+    policy_version TEXT NOT NULL,
+    evidence_ids TEXT NOT NULL,
+    details TEXT,
+    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (work_order_id) REFERENCES work_orders(id) ON DELETE RESTRICT
+);
+CREATE INDEX idx_work_order_events_order ON work_order_events(work_order_id, timestamp);
 
 CREATE TABLE tool_call_audit (
     id TEXT PRIMARY KEY,
@@ -190,15 +213,26 @@ CREATE INDEX idx_audit_efficiency_metric ON tool_call_audit(gate_fired, is_used_
 
 CREATE TABLE documents (
     id TEXT PRIMARY KEY,
+    tenant_id TEXT,
+    vessel_id TEXT,
     equipment_id TEXT,                      -- NULL = vessel-wide or general safety
     vessel_class TEXT,                      -- e.g. "Aframax"
+    manufacturer TEXT,
+    equipment_model TEXT,
     title TEXT NOT NULL,
     content TEXT NOT NULL,
     section_name TEXT,
+    page_number INTEGER,
+    chunk_index INTEGER NOT NULL DEFAULT 0,
+    document_revision TEXT,
+    approval_status TEXT NOT NULL DEFAULT 'approved' CHECK(approval_status IN ('draft','pending','approved','superseded','rejected')),
+    effective_from DATE,
+    effective_to DATE,
+    structure_json TEXT NOT NULL DEFAULT '{}', -- warnings, prerequisites, steps and table metadata
     embedding TEXT,                         -- JSON list of floats for semantic search
     FOREIGN KEY (equipment_id) REFERENCES equipment(id) ON DELETE RESTRICT
 );
-CREATE INDEX idx_documents_lookup ON documents(equipment_id, vessel_class);
+CREATE INDEX idx_documents_lookup ON documents(tenant_id, vessel_id, equipment_id, vessel_class, approval_status);
 
 CREATE INDEX idx_vessels_tenant ON vessels(tenant_id);
 CREATE INDEX idx_threads_tenant ON threads(tenant_id);
