@@ -169,31 +169,55 @@ def main():
             if col1.button("✅ Approve Work Order", use_container_width=True):
 
                 async def _approve():
+                    approval = g.build_approval_binding(
+                        graph_state.values, graph_state.values.get("engineer_id", "unknown-approver")
+                    )
                     await g.app.aupdate_state(
                         cfg,
-                        {"triage_decision": {**graph_state.values["triage_decision"], "human_approval": "approved"}},
+                        {
+                            "triage_decision": {**graph_state.values["triage_decision"], "human_approval": "approved"},
+                            "approval_record": approval,
+                        },
                     )
                     return await g.app.ainvoke(None, config=cfg)
 
-                with st.spinner("Executing..."):
+                with st.spinner("Revalidating evidence and recording approval..."):
                     res = asyncio.run(_approve())
-                st.session_state.messages.append(
-                    {"role": "assistant", "content": "✅ **Work Order Approved and Executed.**"}
-                )
+                reason = (res or {}).get("action_rejection_reason")
+                if (res or {}).get("work_order_created"):
+                    st.session_state.messages.append(
+                        {
+                            "role": "assistant",
+                            "content": "✅ **Work order approval recorded.** The order is approved and awaits release through the vessel’s applicable process.",
+                        }
+                    )
+                else:
+                    st.session_state.messages.append(
+                        {
+                            "role": "assistant",
+                            "content": f"⚠️ **Approval was not applied.** {reason or 'The proposal needs review again.'}",
+                        }
+                    )
                 st.rerun()
 
             if col2.button("❌ Reject", type="primary", use_container_width=True):
 
                 async def _reject():
+                    approval = g.build_approval_binding(
+                        graph_state.values, graph_state.values.get("engineer_id", "unknown-approver")
+                    )
                     await g.app.aupdate_state(
                         cfg,
-                        {"triage_decision": {**graph_state.values["triage_decision"], "human_approval": "rejected"}},
+                        {
+                            "triage_decision": {**graph_state.values["triage_decision"], "human_approval": "rejected"},
+                            "approval_record": approval,
+                        },
                     )
                     return await g.app.ainvoke(None, config=cfg)
 
                 with st.spinner("Canceling..."):
                     res = asyncio.run(_reject())
-                reason = res.get("action_rejection_reason", "Human rejected work order.")
+                reason = res.get("action_rejection_reason", "Human rejected work order.") if res else "Human rejected work order."
                 st.session_state.messages.append(
                     {"role": "assistant", "content": f"❌ **Work Order Rejected.** No action was taken. ({reason})"}
                 )

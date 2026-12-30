@@ -153,6 +153,17 @@ Tracked metrics:
 
 Distributed traces are exported via **OpenTelemetry** (console exporter by default; swap for Jaeger/OTLP by changing `BatchSpanProcessor`).
 
+## Engineering safety and retrieval contracts
+
+- Document retrieval now scopes results by tenant and vessel, excludes unapproved or out-of-date documents, checks equipment/OEM model metadata, and returns page, section and revision provenance. Lexical and dense rankings use reciprocal-rank fusion; query expansion is additive and leaves equipment identifiers untouched. An equipment-specific diagnostic abstains when no applicable approved passage is found.
+- `rag_ingestion.py` provides structure-aware chunk preparation for page-numbered extracted text. It keeps headings and nearby warnings/prerequisites with procedure text. PDF/OCR extraction and document approval remain upstream responsibilities; ingestion must explicitly set applicability and approval metadata.
+- Telemetry used for ATEX decisions is rejected if IDs, timestamp, units, status, finite values, or declared sensor ranges fail deterministic validation. A reported stuck-sensor diagnostic blocks use. ATEX policy remains independent of triage confidence.
+- Workflow-specific diagnostic, logbook, onboarding and checklist data is held in typed namespaces alongside the orchestration state. Low-confidence or explicitly ambiguous routing asks for clarification after the safety gate.
+- Work orders are bound to a proposal hash, policy version, evidence IDs and approver. Lifecycle events are append-only, transitions use optimistic version checks, and approval does not mark work released or completed.
+- MCP retries are bounded, use exponential backoff with jitter, have per-attempt timeouts and an overall deadline, and only retry connection/time-out failures.
+
+SQLite is still the development persistence backend. `ensure_schema()` migrates existing SQLite files for these fields, but SQLite files are not a shared multi-replica store. Before deploying multiple app replicas, move application data, checkpoints and audit events to shared PostgreSQL-backed stores and configure object storage for versioned source documents. That deployment migration is not included in this change.
+
 ## CI/CD
 
 GitHub Actions pipelines at `.github/workflows/`:

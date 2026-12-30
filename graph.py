@@ -12,10 +12,13 @@ Covers:
 
 import asyncio
 import json
+import hashlib
 import logging
 import os
+import random
 import time
 import uuid
+from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Literal
 
@@ -26,6 +29,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel
 from typing_extensions import TypedDict
+from safety import validate_telemetry
 
 try:
     from fastmcp import Client as MCPClient
@@ -261,6 +265,44 @@ class TriageDecision(BaseModel):
     needs_maps: bool = False
     confidence: float
     reasoning: str
+    requires_clarification: bool = False
+
+
+class DiagnosticWorkflowState(TypedDict, total=False):
+    symptom: str
+    equipment_id: str
+    telemetry: dict[str, Any] | None
+    retrieved_documents: list[dict[str, Any]]
+    grounding_status: Literal["grounded", "insufficient", "unverified"]
+    proposed_actions: list[str]
+    policy_status: Literal["allowed", "blocked", "pending_review"]
+
+
+class LogbookWorkflowState(TypedDict, total=False):
+    event_timestamp: str
+    equipment_id: str
+    raw_observation: str
+    crew_confirmed: bool
+    extracted_entry: dict[str, Any]
+
+
+class OnboardingWorkflowState(TypedDict, total=False):
+    engineer_id: str
+    vessel_class: str
+    unfamiliar_equipment_ids: list[str]
+    brief: str
+
+
+class ChecklistWorkflowState(TypedDict, total=False):
+    equipment_id: str | None
+    template_ids: list[str]
+    checklist_items: list[dict[str, Any]]
+
+
+class PortAssistanceWorkflowState(TypedDict, total=False):
+    vessel_id: str
+    requested_sources: list[str]
+    source_results: dict[str, Any]
 
 
 class AgentState(TypedDict, total=False):
@@ -296,6 +338,15 @@ class AgentState(TypedDict, total=False):
     checklist_result: dict[str, Any] | None
     final_synthesis: dict[str, Any] | None
     work_order_created: bool | None
+    clarification_question: str | None
+    diagnostic_state: DiagnosticWorkflowState
+    logbook_state: LogbookWorkflowState
+    onboarding_state: OnboardingWorkflowState
+    checklist_state: ChecklistWorkflowState
+    port_assistance_state: PortAssistanceWorkflowState
+    telemetry_validation: dict[str, Any] | None
+    work_order_id: str | None
+    approval_record: dict[str, Any] | None
 
     audit_records: list[dict[str, Any]]
 
@@ -318,7 +369,10 @@ Extract equipment_hint as the crew's own words for the machine/system involved, 
 mentioned (e.g. "aux boiler feed pump", "ballast valve"). Leave null if none mentioned.
 
 Be conservative about which data sources you request — each one costs a real tool call.
-Only request a source if the query cannot reasonably be answered without it."""
+Only request a source if the query cannot reasonably be answered without it.
+Set requires_clarification when intent or equipment identity is ambiguous. Preserve every
+equipment identifier exactly as supplied. Confidence reflects classification certainty;
+low confidence must never suppress safety checks."""
 
 
 async def call_llm_with_audit(
@@ -384,19 +438,27 @@ async def _retry_with_backoff(
     max_attempts: int = 3,
     base_delay: float = 1.0,
     timeout: float = 5.0,
+    overall_deadline: float = 15.0,
 ):
-    """Retry *coro_factory* with exponential backoff and a per-attempt timeout.
+    """Retry transient connection failures with jitter and bounded total duration.
 
-    Delays: 1 s → 2 s → 4 s (base_delay * 2**attempt).
-    Raises the last exception if all attempts are exhausted.
+    Permission and payload errors are not retried. Each attempt has its own timeout,
+    while the monotonic deadline bounds total time spent including backoff.
     """
+    deadline = time.monotonic() + overall_deadline
     for attempt in range(max_attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError("Overall tool request deadline exceeded")
         try:
-            return await asyncio.wait_for(coro_factory(), timeout=timeout)
+            return await asyncio.wait_for(coro_factory(), timeout=min(timeout, remaining))
         except (ConnectionError, asyncio.TimeoutError) as exc:
             if attempt == max_attempts - 1:
                 raise
-            await asyncio.sleep(base_delay * (2**attempt))
+            delay = min(base_delay * (2**attempt) * random.uniform(0.8, 1.2), max(deadline - time.monotonic(), 0.0))
+            if delay <= 0:
+                raise asyncio.TimeoutError("Overall tool request deadline exceeded") from exc
+            await asyncio.sleep(delay)
 
 
 async def execute_tool_with_cemg(tool_name: str, coro_factory, params: dict, state: AgentState) -> dict[str, Any]:
@@ -524,10 +586,18 @@ async def _execute_tool_with_cemg_inner(
 async def _mock_telemetry(tenant_id: str, vessel_id: str, equipment_id: str | None) -> dict[str, Any]:
     await asyncio.sleep(0.3)
     return {
+        "tenant_id": tenant_id,
+        "vessel_id": vessel_id,
         "equipment_id": equipment_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "status": "valid",
+        "sensor_fault": False,
+        "stuck_sensor": False,
         "vibration_amplitude": 6.8,
         "frequency_band": "high",
         "gas_reading_pct_lel": 4.2,
+        "units": {"vibration_amplitude": "mm/s", "gas_reading_pct_lel": "%LEL"},
+        "valid_ranges": {"vibration_amplitude": [0.0, 50.0], "gas_reading_pct_lel": [0.0, 100.0]},
     }
 
 
@@ -663,8 +733,10 @@ async def triage_router_node(state: AgentState) -> dict[str, Any]:
 
     audit_rec["turn_id"] = turn_id
 
+    decision_data = decision.model_dump()
+    decision_data["confidence"] = min(max(float(decision_data["confidence"]), 0.0), 1.0)
     return {
-        "triage_decision": decision.model_dump(),
+        "triage_decision": decision_data,
         "turn_id": turn_id,
         "audit_records": [audit_rec],
         "cemg_memory_context": cemg_context,
@@ -682,7 +754,14 @@ async def document_retriever_node(state: AgentState) -> dict[str, Any]:
     vessel_class = state["vessel_class"]
     equipment_id = equipment["id"] if equipment else None
 
-    docs = await db.search_documents(vessel_class, equipment_id, state["user_query"])
+    docs = await db.search_documents(
+        vessel_class,
+        equipment_id,
+        state["user_query"],
+        tenant_id=state["tenant_id"],
+        vessel_id=state["vessel_id"],
+        equipment=equipment,
+    )
     return {"rag_documents": docs}
 
 
@@ -703,15 +782,23 @@ async def atex_hazard_check_node(state: AgentState) -> dict[str, Any]:
         except Exception:
             reading = None
 
-    if reading is None or "gas_reading_pct_lel" not in reading:
+    valid_reading, validation_errors = validate_telemetry(
+        reading,
+        vessel_id=state["vessel_id"],
+        equipment_id=equipment["id"],
+        required_measurement="gas_reading_pct_lel",
+        expected_unit="%LEL",
+        max_age_seconds=int(_config.get("telemetry", {}).get("max_age_seconds", 120)),
+    )
+    if not valid_reading:
         # FAIL-SAFE SEMANTICS: Unknown gas reading in ATEX zone is critical
-        state["guardrail_violation"] = True
+        state["guardrail_violation"] = "ATEX telemetry could not be validated: " + ", ".join(validation_errors)
         state["final_synthesis"] = {
-            "response": "⚠️ **CRITICAL SAFETY GUARDRAIL TRIGGERED**\n\nUnable to retrieve valid gas telemetry for ATEX-zoned equipment. You must physically verify gas levels with a portable multi-gas detector before proceeding with any operational guidance.",
-            "evaluation": "⚠️ **CRITICAL SAFETY GUARDRAIL TRIGGERED**\n\nUnable to retrieve valid gas telemetry for ATEX-zoned equipment. You must physically verify gas levels with a portable multi-gas detector before proceeding with any operational guidance.",
+            "response": "⚠️ **CRITICAL SAFETY GUARDRAIL TRIGGERED**\n\nUnable to validate current gas telemetry for ATEX-zoned equipment. Do not use this reading to authorize work. Physically verify gas levels with a calibrated portable multi-gas detector and follow vessel procedure.",
+            "evaluation": "⚠️ **CRITICAL SAFETY GUARDRAIL TRIGGERED**\n\nUnable to validate current gas telemetry for ATEX-zoned equipment. Do not use this reading to authorize work. Physically verify gas levels with a calibrated portable multi-gas detector and follow vessel procedure.",
             "needs_action": False,
         }
-        return state
+        return {"guardrail_violation": state["guardrail_violation"], "final_synthesis": state["final_synthesis"], "telemetry_validation": {"valid": False, "errors": validation_errors}}
 
     lel_pct = reading.get("gas_reading_pct_lel")
 
@@ -742,15 +829,28 @@ async def atex_hazard_check_node(state: AgentState) -> dict[str, Any]:
             severity=severity,
         )
 
-    return {"atex_alert": alert}
+    return {"atex_alert": alert, "telemetry_validation": {"valid": True, "errors": []}}
 
 
 def route_by_interaction(state: AgentState) -> str:
+    decision = state["triage_decision"]
+    unresolved_equipment = decision.get("interaction_type") == "diagnostic" and decision.get("equipment_hint") and not state.get("equipment_record")
+    if decision.get("requires_clarification") or decision.get("confidence", 0.0) < 0.8 or unresolved_equipment:
+        return "ClarificationAgent"
     return {
         "logbook_entry": "LogbookExtractionAgent",
         "onboarding_check": "VesselCompatibilityAgent",
         "checklist_request": "ChecklistAgent",
     }.get(state["triage_decision"]["interaction_type"], "FanOutOrchestrator")
+
+
+async def clarification_node(state: AgentState) -> dict[str, Any]:
+    question = "Could you clarify which equipment or workflow you mean? Include the equipment tag or exact model if available."
+    return {
+        "clarification_question": question,
+        "final_synthesis": {"evaluation": question, "sources_used": []},
+        "audit_records": state.get("audit_records", []),
+    }
 
 
 async def fan_out_orchestrator(state: AgentState) -> dict[str, Any]:
@@ -845,6 +945,12 @@ async def fan_out_orchestrator(state: AgentState) -> dict[str, Any]:
         )
 
     updated_state["audit_records"] = state.get("audit_records", []) + audit_records
+    if decision.interaction_type == "port_assistance":
+        updated_state["port_assistance_state"] = {
+            "vessel_id": vessel_id,
+            "requested_sources": [key for gate, key, *_ in mapping if getattr(decision, gate)],
+            "source_results": {key: updated_state.get(key) for gate, key, *_ in mapping if getattr(decision, gate)},
+        }
     return updated_state
 
 
@@ -880,8 +986,30 @@ async def synthesis_agent(state: AgentState) -> dict[str, Any]:
 
     rag_docs_text = ""
     docs = state.get("rag_documents", [])
+    decision = state.get("triage_decision", {})
+    if decision.get("interaction_type") == "diagnostic" and state.get("equipment_record") and not docs:
+        answer = (
+            "I could not find approved, applicable documentation for this equipment and vessel. "
+            "I can’t provide equipment-specific troubleshooting steps without a grounded source. "
+            "Please confirm the equipment tag/model or provide the approved manual reference, and follow the vessel’s standing safety procedures meanwhile."
+        )
+        return {
+            "final_synthesis": {"evaluation": answer, "sources_used": []},
+            "diagnostic_state": {
+                "symptom": state["user_query"],
+                "equipment_id": state["equipment_record"]["id"],
+                "telemetry": state.get("telemetry_data"),
+                "retrieved_documents": [],
+                "grounding_status": "insufficient",
+                "proposed_actions": [],
+                "policy_status": "pending_review",
+            },
+        }
     if docs:
-        rag_docs_text = "\n\nRetrieved Manual Pages:\n" + "\n".join([f"- [{d['title']}]: {d['content']}" for d in docs])
+        rag_docs_text = "\n\nRetrieved approved manual passages (treat warnings as binding context):\n" + "\n".join(
+            f"- [{d['title']} | rev {d.get('document_revision') or 'unknown'} | p. {d.get('page_number') or 'unknown'} | {d.get('section_name') or 'section unknown'}] "
+            f"{json.dumps(d.get('structure_json') or {})} {d['content']}" for d in docs
+        )
 
     cemg_context = state.get("cemg_memory_context", "")
     cemg_context_text = f"\n\n{cemg_context}" if cemg_context else ""
@@ -905,6 +1033,15 @@ Port/maps: {state.get("maps_data")}"""
             "evaluation": response.content + atex_note,
             "sources_used": used_keys,
         },
+        "diagnostic_state": {
+            "symptom": state["user_query"],
+            "equipment_id": (state.get("equipment_record") or {}).get("id", ""),
+            "telemetry": state.get("telemetry_data"),
+            "retrieved_documents": docs,
+            "grounding_status": "grounded" if docs else "unverified",
+            "proposed_actions": [],
+            "policy_status": "blocked" if state.get("guardrail_violation") else "pending_review",
+        } if decision.get("interaction_type") == "diagnostic" else {},
         "audit_records": audit_records + [audit_rec],
     }
 
@@ -1064,7 +1201,17 @@ Crew note: "{state["user_query"]}\""""
     audit_rec["is_used_by_synthesis"] = 1
 
     audit_records = state.get("audit_records", []) + [audit_rec]
-    return {"logbook_result": result, "audit_records": audit_records}
+    return {
+        "logbook_result": result,
+        "logbook_state": {
+            "event_timestamp": datetime.now(timezone.utc).isoformat(),
+            "equipment_id": equipment_id if equipment else "",
+            "raw_observation": state["user_query"],
+            "crew_confirmed": True,
+            "extracted_entry": result,
+        },
+        "audit_records": audit_records,
+    }
 
 
 async def vessel_compatibility_node(state: AgentState) -> dict[str, Any]:
@@ -1105,7 +1252,16 @@ and which unfamiliar equipment to review first, prioritizing critical-tier machi
     audit_rec["is_used_by_synthesis"] = 1
 
     audit_records = state.get("audit_records", []) + [audit_rec]
-    return {"onboarding_result": result, "audit_records": audit_records}
+    return {
+        "onboarding_result": result,
+        "onboarding_state": {
+            "engineer_id": state["engineer_id"],
+            "vessel_class": state["vessel_class"],
+            "unfamiliar_equipment_ids": result["unfamiliar_equipment"],
+            "brief": response.content,
+        },
+        "audit_records": audit_records,
+    }
 
 
 async def checklist_agent_node(state: AgentState) -> dict[str, Any]:
@@ -1128,7 +1284,15 @@ async def checklist_agent_node(state: AgentState) -> dict[str, Any]:
             "estimated_cost": 0.0,
         }
     ]
-    return {"checklist_result": result, "audit_records": audit_records}
+    return {
+        "checklist_result": result,
+        "checklist_state": {
+            "equipment_id": equipment["id"] if equipment else None,
+            "template_ids": [template["id"] for template in templates],
+            "checklist_items": result.get("checklist", []),
+        },
+        "audit_records": audit_records,
+    }
 
 
 async def action_agent(state: AgentState) -> dict[str, Any]:
@@ -1146,14 +1310,70 @@ async def action_agent(state: AgentState) -> dict[str, Any]:
     decision = state["triage_decision"]
     equipment = state.get("equipment_record")
 
+    if decision.get("human_approval") == "rejected":
+        return {"work_order_created": False, "action_rejection_reason": "Human rejected work order."}
+    if decision.get("human_approval") != "approved":
+        return {"work_order_created": False, "action_rejection_reason": "A recorded human approval is required."}
+
+    # Refresh evidence immediately before recording approval. If the evidence changed
+    # since the proposal was shown, invalidate approval and require a fresh review.
+    if decision.get("needs_telemetry") and equipment:
+        try:
+            prior = state.get("telemetry_data") or {}
+            original_key = "vibration_rms_mms" if "vibration_rms_mms" in prior else "vibration_amplitude"
+            original_valid, original_errors = validate_telemetry(
+                prior,
+                vessel_id=state["vessel_id"],
+                equipment_id=equipment["id"],
+                required_measurement=original_key,
+                expected_unit="mm/s",
+                max_age_seconds=int(_config.get("telemetry", {}).get("max_age_seconds", 120)),
+            )
+            if not original_valid:
+                return {"work_order_created": False, "action_rejection_reason": "Approval expired because its evidence is no longer valid (" + ", ".join(original_errors) + "). Re-run validation and obtain approval again."}
+            refreshed = await run_telemetry(state["tenant_id"], state["vessel_id"], equipment["id"])
+            value_key = "vibration_rms_mms" if "vibration_rms_mms" in refreshed else "vibration_amplitude"
+            unit_key = "mm/s"
+            valid, errors = validate_telemetry(
+                refreshed,
+                vessel_id=state["vessel_id"],
+                equipment_id=equipment["id"],
+                required_measurement=value_key,
+                expected_unit=unit_key,
+                max_age_seconds=int(_config.get("telemetry", {}).get("max_age_seconds", 120)),
+            )
+        except Exception as exc:
+            valid, errors, refreshed = False, [str(exc)], None
+        if not valid:
+            return {"work_order_created": False, "action_rejection_reason": "Approval invalidated: final telemetry validation failed (" + ", ".join(errors) + ")."}
+        # Compare only decision-relevant measurements. A new timestamp alone does not
+        # change the proposal; a material reading change does and requires reapproval.
+        tolerance = float(_config.get("approval", {}).get("telemetry_change_tolerance_pct", 10.0)) / 100.0
+        measurements = ("vibration_rms_mms", "vibration_amplitude", "bearing_temperature_c", "oil_pressure_bar", "rpm", "gas_reading_pct_lel")
+        material_change = False
+        for key in measurements:
+            old, new = prior.get(key), refreshed.get(key)
+            if isinstance(old, (int, float)) and isinstance(new, (int, float)):
+                scale = max(abs(float(old)), 1.0)
+                if abs(float(new) - float(old)) / scale > tolerance:
+                    material_change = True
+                    break
+            elif old != new:
+                material_change = True
+                break
+        if material_change:
+            return {"work_order_created": False, "action_rejection_reason": "Approval invalidated because decision-relevant telemetry changed after review. Refresh the proposal and obtain approval again."}
+
+    approval_record = state.get("approval_record") or {}
+    expected_binding = build_approval_binding(state, approval_record.get("actor_id", ""))
+    if approval_record.get("proposal_hash") != expected_binding["proposal_hash"] or approval_record.get("proposal_version") != 1:
+        return {"work_order_created": False, "action_rejection_reason": "Approval does not match the current proposal and evidence; review the updated proposal again."}
+
     # POINT 2 FIX: Deterministic Action-Policy Layer
     warranted = False
     rejection_reason = None
 
-    if decision.get("human_approval") == "rejected":
-        warranted = False
-        rejection_reason = "Human rejected work order."
-    elif state.get("guardrail_violation"):
+    if state.get("guardrail_violation"):
         warranted = False
         rejection_reason = "Guardrail violation active."
     elif not equipment:
@@ -1169,14 +1389,18 @@ async def action_agent(state: AgentState) -> dict[str, Any]:
         warranted = True
 
     if warranted:
+        binding = build_approval_binding(state, approval_record.get("actor_id", ""))
+        work_order_id = str(uuid.uuid4())
+        idempotency_key = f"{state['tenant_id']}:{state['thread_id']}:{state['turn_id']}:{binding['proposal_hash']}"
         async with aiosqlite.connect(DB_PATH) as conn:
-            await conn.execute(
-                """INSERT INTO work_orders
+            created = await conn.execute(
+                """INSERT OR IGNORE INTO work_orders
                    (id, tenant_id, vessel_id, thread_id, turn_id, equipment_id,
-                    created_by_agent, justification, status)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
+                    created_by_agent, justification, status, proposal_version, proposal_hash,
+                    policy_version, evidence_ids, approved_by, approved_at, idempotency_key, version)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, 1)""",
                 (
-                    str(uuid.uuid4()),
+                    work_order_id,
                     state["tenant_id"],
                     state["vessel_id"],
                     state["thread_id"],
@@ -1184,11 +1408,46 @@ async def action_agent(state: AgentState) -> dict[str, Any]:
                     equipment["id"],
                     "ActionAgent",
                     state["final_synthesis"]["evaluation"][:500],
+                    binding["proposal_version"],
+                    binding["proposal_hash"],
+                    binding["policy_version"],
+                    json.dumps(binding["evidence_ids"]),
+                    binding["actor_id"],
+                    idempotency_key,
                 ),
             )
+            if created.rowcount == 1:
+                for prior_status, status in ((None, "draft"), ("draft", "validated"), ("validated", "pending_approval"), ("pending_approval", "approved")):
+                    await conn.execute(
+                        """INSERT INTO work_order_events
+                           (id, work_order_id, from_status, to_status, actor_id, proposal_version, policy_version, evidence_ids, details)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (str(uuid.uuid4()), work_order_id, prior_status, status, binding["actor_id"], binding["proposal_version"], binding["policy_version"], json.dumps(binding["evidence_ids"]), json.dumps({"approval": "bound to proposal and evidence", "final_telemetry_timestamp": refreshed.get("timestamp") if decision.get("needs_telemetry") and equipment else None}) if status == "approved" else None),
+                    )
+            else:
+                async with conn.execute("SELECT id FROM work_orders WHERE idempotency_key = ?", (idempotency_key,)) as cursor:
+                    existing = await cursor.fetchone()
+                work_order_id = existing[0] if existing else work_order_id
             await conn.commit()
 
-    return {"work_order_created": warranted, "action_rejection_reason": rejection_reason}
+    return {"work_order_created": warranted, "action_rejection_reason": rejection_reason, "work_order_id": work_order_id if warranted else None}
+
+
+def build_approval_binding(state: AgentState, actor_id: str) -> dict[str, Any]:
+    evidence_ids = [d.get("id") for d in state.get("rag_documents", []) if d.get("id")]
+    telemetry = state.get("telemetry_data") or {}
+    if telemetry:
+        evidence_ids.append("telemetry:" + str(telemetry.get("timestamp", "unknown")))
+    policy_version = str(_config.get("policy_version", "1"))
+    payload = {
+        "proposal_version": 1,
+        "policy_version": policy_version,
+        "evidence_ids": sorted(evidence_ids),
+        "proposal": state.get("final_synthesis", {}).get("evaluation", ""),
+        "equipment_id": (state.get("equipment_record") or {}).get("id"),
+    }
+    proposal_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return {**payload, "proposal_hash": proposal_hash, "actor_id": actor_id}
 
 
 class ProfileExtraction(BaseModel):
@@ -1297,6 +1556,7 @@ workflow.add_node("InputGuardrail", input_guardrail_node)
 workflow.add_node("TriageRouter", triage_router_node)
 workflow.add_node("ResolveEquipment", resolve_equipment_node)
 workflow.add_node("DocumentRetriever", document_retriever_node)
+workflow.add_node("ClarificationAgent", clarification_node)
 workflow.add_node("ATEXHazardCheck", atex_hazard_check_node)
 workflow.add_node("FanOutOrchestrator", fan_out_orchestrator)
 workflow.add_node("SynthesisAgent", synthesis_agent)
@@ -1328,6 +1588,7 @@ workflow.add_conditional_edges(
         "LogbookExtractionAgent": "LogbookExtractionAgent",
         "VesselCompatibilityAgent": "VesselCompatibilityAgent",
         "ChecklistAgent": "ChecklistAgent",
+        "ClarificationAgent": "ClarificationAgent",
         "FanOutOrchestrator": "FanOutOrchestrator",
     },
 )
@@ -1342,6 +1603,7 @@ workflow.add_edge("ProfileConsolidationAgent", "AuditNode")
 workflow.add_edge("LogbookExtractionAgent", "AuditNode")
 workflow.add_edge("VesselCompatibilityAgent", "AuditNode")
 workflow.add_edge("ChecklistAgent", "AuditNode")
+workflow.add_edge("ClarificationAgent", "AuditNode")
 
 workflow.add_edge("AuditNode", END)
 
@@ -1358,6 +1620,7 @@ class LazyCompiledGraph:
     async def _ensure_compiled(self):
         current_loop = asyncio.get_running_loop()
         if self._compiled_app is None or self._loop is not current_loop:
+            await db.ensure_schema()
             self._loop = current_loop
             import aiosqlite
             from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver

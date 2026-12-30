@@ -93,6 +93,7 @@ async def run_scenario(name, user_query, triage_decision, log_extraction=None, e
         "vessel_class": "Aframax",
         "thread_id": THREAD_ID,
         "engineer_id": engineer_id,
+        "user_role": "chief_engineer",
         "user_query": user_query,
         "turn_id": turn_id,
     }
@@ -106,8 +107,13 @@ async def run_scenario(name, user_query, triage_decision, log_extraction=None, e
         if graph_state.next and "ActionAgent" in graph_state.next:
             print("(paused before ActionAgent -- simulating human approval, resuming)")
             # Simulate human clicking 'Approve' in UI
+            approval = g.build_approval_binding(graph_state.values, engineer_id)
             await g.app.aupdate_state(
-                cfg, {"triage_decision": {**graph_state.values["triage_decision"], "human_approval": "approved"}}
+                cfg,
+                {
+                    "triage_decision": {**graph_state.values["triage_decision"], "human_approval": "approved"},
+                    "approval_record": approval,
+                },
             )
             result = await g.app.ainvoke(None, config=cfg)
 
