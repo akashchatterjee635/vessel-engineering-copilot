@@ -1,5 +1,5 @@
 """
-Real-LLM smoke test — uses the actual OpenAI API with gpt-5.4-mini.
+Real-LLM smoke test — uses the actual OpenAI API with GPT-6 Luna by default.
 
 Runs only 2 scenarios to minimise token spend:
   1. A simple informational query (triage + synthesis, no fan-out)
@@ -45,10 +45,10 @@ os.environ["VESSEL_COPILOT_DB"] = os.path.join(ROOT, "test_vessel_copilot.db")
 os.environ["VESSEL_COPILOT_CHECKPOINTS_DB"] = os.path.join(ROOT, "test_vessel_checkpoints_real.db")
 os.environ["MODEL_CONFIG_PATH"] = os.path.join(ROOT, "mlops", "model_config.yaml")
 os.environ["CEMG_SQLITE_PATH"] = os.path.join(ROOT, "cemg_memory.db")
-model = os.environ.get("VESSEL_COPILOT_MODEL", "gpt-5.4-mini")
+model = os.environ.get("VESSEL_COPILOT_MODEL", "gpt-6-luna")
 
 print(f"Using model: {model}")
-print(f"API key: {api_key[:8]}...{api_key[-4:]}")
+print("API key: configured (value hidden)")
 print()
 
 # Initialize CEMG database tables before importing graph
