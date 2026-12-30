@@ -13,3 +13,5 @@ langgraph-checkpoint-sqlite
 prometheus_client
 opentelemetry-api
 opentelemetry-sdk
+rank-bm25>=0.2.2
+usearch>=2.24.0

@@ -3,14 +3,92 @@ orchestration logic isn't tangled with SQL, and so these functions are
 independently testable/mockable."""
 
 import json
+import math
 import os
 import re
+import threading
 import uuid
 from typing import Any
 
 import aiosqlite
+from rank_bm25 import BM25Okapi
 
 DB_PATH = os.environ.get("VESSEL_COPILOT_DB", "vessel_copilot.db")
+
+_dense_index_lock = threading.RLock()
+_dense_index_cache: dict[str, Any] = {"db_path": None, "signature": None, "index": None, "label_to_id": {}}
+
+
+def _search_tokens(text: str) -> list[str]:
+    """Tokenize text consistently for BM25 while preserving technical identifiers."""
+    return re.findall(r"[a-z0-9][a-z0-9._/-]*", text.lower())
+
+
+def _invalidate_dense_index() -> None:
+    """Force a rebuild after document embeddings are inserted or updated."""
+    with _dense_index_lock:
+        _dense_index_cache.update(db_path=None, signature=None, index=None, label_to_id={})
+
+
+def invalidate_document_vector_index() -> None:
+    """Invalidate the process-local HNSW cache after a document embedding mutation."""
+    _invalidate_dense_index()
+
+
+async def _get_dense_index(db: aiosqlite.Connection):
+    """Return a process-local HNSW index for stored document vectors, if available."""
+    try:
+        import numpy as np
+        from usearch import DenseIndex, DenseMetric
+    except (ImportError, OSError):
+        return None, {}
+
+    cursor = await db.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM documents WHERE embedding IS NOT NULL")
+    count, max_rowid = await cursor.fetchone()
+    signature = (count, max_rowid)
+    with _dense_index_lock:
+        if _dense_index_cache["db_path"] == DB_PATH and _dense_index_cache["signature"] == signature:
+            return _dense_index_cache["index"], _dense_index_cache["label_to_id"]
+
+    cursor = await db.execute("SELECT id, embedding FROM documents WHERE embedding IS NOT NULL ORDER BY rowid")
+    rows = await cursor.fetchall()
+    vectors: list[list[float]] = []
+    label_to_id: dict[int, str] = {}
+    dimensions: int | None = None
+    for row in rows:
+        try:
+            vector = json.loads(row["embedding"])
+            if not isinstance(vector, list) or not vector:
+                continue
+            vector = [float(value) for value in vector]
+            if dimensions is None:
+                dimensions = len(vector)
+            if len(vector) != dimensions or not all(math.isfinite(value) for value in vector):
+                continue
+            label = len(label_to_id)
+            vectors.append(vector)
+            label_to_id[label] = row["id"]
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+
+    index = None
+    if vectors:
+        try:
+            index = DenseIndex.init_ram(
+                dimensions=dimensions,
+                metric=DenseMetric.ANGULAR,
+                connectivity=16,
+            )
+            index.insert(np.arange(len(vectors)), np.asarray(vectors, dtype=np.float32))
+        except Exception:
+            # Invalid or inconsistent vectors must not take down document retrieval.
+            index = None
+
+    with _dense_index_lock:
+        _dense_index_cache.update(
+            db_path=DB_PATH, signature=signature, index=index, label_to_id=label_to_id
+        )
+    return index, label_to_id
 
 
 async def ensure_schema() -> None:
@@ -268,15 +346,11 @@ async def search_documents(
     equipment: dict[str, Any] | None = None,
     limit: int = 6,
 ) -> list[dict[str, Any]]:
-    """
-    Hybrid RAG Search:
-    1. Hard metadata filtering by applicability and approval status.
-    2. Local BM25-style lexical term scoring with exact-identifier boosts.
-    3. Optional dense cosine scoring from OpenAI query/document embeddings.
-    4. Reciprocal rank fusion of the lexical and dense result lists.
+    """Hybrid RAG search using BM25Okapi, HNSW dense lookup, and reciprocal-rank fusion.
 
-    This is application-level scoring, not a call to a dedicated BM25 engine. No
-    learned or cross-encoder reranker is applied after fusion.
+    Metadata filters are hard constraints. Exact identifier boosts supplement BM25.
+    HNSW is optional at runtime; when its native package is unavailable or the index
+    cannot be built, dense results use exact cosine scoring. No learned reranker runs.
     """
     # Keep identifiers intact for exact matching; normalize other terms for BM25-like ranking.
     tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9._/-]*", query.lower())
@@ -288,7 +362,8 @@ async def search_documents(
     }
     words = [w for w in tokens if len(w) > 2]
     # Search expansion is additive and never rewrites equipment identifiers or the user query.
-    words.extend(alias for word in tokens for alias in synonym_map.get(word, set()))
+    expanded_words = words + [alias for word in tokens for alias in synonym_map.get(word, set())]
+    query_terms = _search_tokens(" ".join(expanded_words))
     exact_terms = {w for w in tokens if any(c.isdigit() for c in w) or "-" in w or "/" in w}
 
     # Semantic setup (if API key available, else skip semantic)
@@ -303,7 +378,7 @@ async def search_documents(
             pass
 
     def cosine_similarity(v1, v2):
-        if not v1 or not v2:
+        if not v1 or not v2 or len(v1) != len(v2):
             return 0.0
         dot = sum(a * b for a, b in zip(v1, v2))
         norm1 = sum(a * a for a in v1) ** 0.5
@@ -344,38 +419,58 @@ async def search_documents(
 
         lexical_ranked: list[tuple[float, dict[str, Any]]] = []
         semantic_ranked: list[tuple[float, dict[str, Any]]] = []
-        avg_len = max(
-            sum(len(re.findall(r"\w+", str(c.get("content") or ""))) for c in candidates) // max(len(candidates), 1),
-            1,
-        )
+        tokenized_corpus: list[list[str]] = []
         for cand in candidates:
             text = " ".join(str(cand.get(k) or "") for k in (
                 "title", "content", "section_name", "manufacturer", "equipment_model"
             )).lower()
-            text_tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9._/-]*", text)
-            # BM25-style term weighting with document-length normalization.
-            doc_len = max(len(text_tokens), 1)
-            lexical_score = 0.0
-            for word in set(words):
-                tf = text_tokens.count(word)
-                if tf:
-                    lexical_score += (tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * doc_len / avg_len))
-            for identifier in exact_terms:
-                if identifier in text:
-                    lexical_score += 3.0
-            if lexical_score > 0:
-                lexical_ranked.append((lexical_score, cand))
+            tokenized_corpus.append(_search_tokens(text))
 
-            semantic_score = 0.0
-            if query_embedding and cand.get("embedding"):
+        if candidates and query_terms:
+            bm25 = BM25Okapi(tokenized_corpus)
+            bm25_scores = bm25.get_scores(query_terms)
+            for score, doc_tokens, cand in zip(bm25_scores, tokenized_corpus, candidates):
+                lexical_score = float(score) + sum(3.0 for identifier in exact_terms if identifier in doc_tokens)
+                if any(term in doc_tokens for term in query_terms):
+                    lexical_ranked.append((lexical_score, cand))
+
+        if query_embedding and candidates:
+            candidate_ids = {cand["id"] for cand in candidates}
+            dense_index, label_to_id = await _get_dense_index(db)
+            if dense_index is not None:
                 try:
-                    doc_embedding = json.loads(cand["embedding"])
-                    semantic_score = cosine_similarity(query_embedding, doc_embedding)
-                except Exception:
-                    pass
+                    import numpy as np
 
-            if semantic_score > 0:
-                semantic_ranked.append((semantic_score, cand))
+                    wanted = min(len(label_to_id), len(candidate_ids))
+                    matches = dense_index.search(
+                        np.asarray(query_embedding, dtype=np.float32),
+                        max(1, wanted),
+                        predicate=lambda label: label_to_id.get(int(label)) in candidate_ids,
+                    )
+                    by_id = {cand["id"]: cand for cand in candidates}
+                    for label, _distance in matches[0]:
+                        cand = by_id.get(label_to_id.get(int(label)))
+                        try:
+                            semantic_score = cosine_similarity(query_embedding, json.loads(cand["embedding"])) if cand else 0.0
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            semantic_score = 0.0
+                        if cand is not None and semantic_score > 0:
+                            semantic_ranked.append((semantic_score, cand))
+                except Exception:
+                    semantic_ranked.clear()
+
+            if not semantic_ranked:
+                # Exact fallback also covers HNSW filter/API errors and small empty indexes.
+                for cand in candidates:
+                    if not cand.get("embedding"):
+                        continue
+                    try:
+                        doc_embedding = json.loads(cand["embedding"])
+                        semantic_score = cosine_similarity(query_embedding, doc_embedding)
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        continue
+                    if semantic_score > 0:
+                        semantic_ranked.append((semantic_score, cand))
 
         lexical_ranked.sort(key=lambda x: x[0], reverse=True)
         semantic_ranked.sort(key=lambda x: x[0], reverse=True)
