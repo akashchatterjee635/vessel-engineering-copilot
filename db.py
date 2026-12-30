@@ -270,10 +270,13 @@ async def search_documents(
 ) -> list[dict[str, Any]]:
     """
     Hybrid RAG Search:
-    1. Metadata filtering (vessel_class, equipment_id)
-    2. Dense Semantic Search (Cosine Similarity using OpenAI embeddings)
-    3. Lexical Search (Keyword overlap / TF-IDF approximation)
-    4. Reciprocal Rank Fusion / Score Normalization
+    1. Hard metadata filtering by applicability and approval status.
+    2. Local BM25-style lexical term scoring with exact-identifier boosts.
+    3. Optional dense cosine scoring from OpenAI query/document embeddings.
+    4. Reciprocal rank fusion of the lexical and dense result lists.
+
+    This is application-level scoring, not a call to a dedicated BM25 engine. No
+    learned or cross-encoder reranker is applied after fusion.
     """
     # Keep identifiers intact for exact matching; normalize other terms for BM25-like ranking.
     tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9._/-]*", query.lower())
